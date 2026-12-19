@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: aman-kumar-3d-portfolio
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: node server/index.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ADMIN_EMAIL
+        value: kumaraman13g@gmail.com
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "465"
+      - key: SMTP_USER
+        value: kumaraman13g@gmail.com
+      - key: SMTP_PASS
+        sync: false
+      - key: NOTIFY_TO
+        value: kumaraman13g@gmail.com
