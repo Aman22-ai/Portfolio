@@ -19,7 +19,7 @@ const PORTFOLIO_DATA = {
   aboutBio:
     "Hello! Aman Kumar here — a Computer Science & Engineering graduate (2021–2025) from Punjab Technical University, Punjab, with early schooling from GMSSS-22A, Chandigarh and A.A.R. Jain Model Sr. Sec. School, Derabassi. I focus on turning complex workflows into clean, reliable software.",
   location: "Punjab / Chandigarh / Derabassi, India",
-  photoUrl: "https://amankumarweb1.netlify.app/AmanPic.jpeg",
+  photoUrl: "/aman-profile.jpg",
   resumeUrl: "https://amankumarweb1.netlify.app/Aman_Kumar_Resume%20(1).pdf",
   whatsappDisplay: "+91 98551 19576",
   whatsappUrl: "https://wa.me/919855119576",

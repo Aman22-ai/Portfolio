@@ -459,6 +459,7 @@ main,
   height: 100%;
   border-radius: 25px;
   object-fit: cover;
+  object-position: 42% 16%;
   display: grid;
   place-items: center;
   background: #080c16;
