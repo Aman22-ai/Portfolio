@@ -97,12 +97,53 @@ function writeSubmissions(items) {
 }
 
 async function sendAdminNotification(entry) {
+  const resendKey = process.env.RESEND_API_KEY;
   const smtpUser = process.env.SMTP_USER;
   const smtpPass = process.env.SMTP_PASS;
   const smtpHost = process.env.SMTP_HOST || "smtp.gmail.com";
   const smtpPort = Number(process.env.SMTP_PORT || 465);
 
   const template = buildNotificationEmail(entry);
+
+  // Optional HTTPS delivery via Resend (never blocked by PaaS SMTP firewalls)
+  if (resendKey) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      const resp = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          from: process.env.RESEND_FROM || "Portfolio <onboarding@resend.dev>",
+          to: [NOTIFY_TO],
+          reply_to: entry.email,
+          subject: template.subject,
+          html: template.html,
+          text: template.text,
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!resp.ok) {
+        const errText = await resp.text();
+        throw new Error(errText || `Resend HTTP ${resp.status}`);
+      }
+      return {
+        emailStatus: "sent",
+        emailError: "",
+        notificationHtml: template.html,
+      };
+    } catch (err) {
+      return {
+        emailStatus: "failed",
+        emailError: err.message || "Resend email failed.",
+        notificationHtml: template.html,
+      };
+    }
+  }
 
   if (!smtpUser || !smtpPass) {
     return {
@@ -117,6 +158,9 @@ async function sendAdminNotification(entry) {
       host: smtpHost,
       port: smtpPort,
       secure: smtpPort === 465,
+      connectionTimeout: 6000,
+      greetingTimeout: 6000,
+      socketTimeout: 8000,
       auth: {
         user: smtpUser,
         pass: smtpPass,
@@ -265,14 +309,43 @@ const server = http.createServer(async (req, res) => {
         createdAt: new Date().toISOString(),
       };
 
-      const emailResult = await sendAdminNotification(entry);
-      entry.emailStatus = emailResult.emailStatus;
-      entry.emailError = emailResult.emailError;
-      entry.notificationHtml = emailResult.notificationHtml;
+      const template = buildNotificationEmail(entry);
+      const emailConfigured = Boolean(
+        process.env.RESEND_API_KEY ||
+          (process.env.SMTP_USER && process.env.SMTP_PASS)
+      );
+
+      entry.emailStatus = emailConfigured ? "sending" : "smtp_not_configured";
+      entry.emailError = emailConfigured
+        ? ""
+        : "Add SMTP_USER and SMTP_PASS in .env to enable email delivery.";
+      entry.notificationHtml = template.html;
 
       const submissions = readSubmissions();
       submissions.unshift(entry);
       writeSubmissions(submissions);
+
+      if (emailConfigured) {
+        // Wait up to 2.5s for fast confirmation, otherwise finish in background so UI never hangs
+        const emailJob = sendAdminNotification(entry).then((emailResult) => {
+          const current = readSubmissions();
+          const idx = current.findIndex((item) => item.id === entry.id);
+          if (idx !== -1) {
+            current[idx].emailStatus = emailResult.emailStatus;
+            current[idx].emailError = emailResult.emailError;
+            writeSubmissions(current);
+          }
+          return emailResult;
+        });
+
+        const fastResult = await Promise.race([
+          emailJob,
+          new Promise((resolve) =>
+            setTimeout(() => resolve({ emailStatus: "queued" }), 2500)
+          ),
+        ]);
+        entry.emailStatus = fastResult.emailStatus;
+      }
 
       return sendJson(res, 201, {
         success: true,

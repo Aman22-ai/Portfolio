@@ -464,11 +464,17 @@ export default function AdminPage({ onBack }) {
                       className={`status-chip ${
                         selectedItem.emailStatus === "sent"
                           ? "chip-read"
+                          : selectedItem.emailStatus === "queued" ||
+                            selectedItem.emailStatus === "sending"
+                          ? "chip-new"
                           : "chip-warn"
                       }`}
                     >
                       {selectedItem.emailStatus === "sent"
                         ? "Email Sent to Admin"
+                        : selectedItem.emailStatus === "queued" ||
+                          selectedItem.emailStatus === "sending"
+                        ? "Email Queued"
                         : selectedItem.emailStatus === "failed"
                         ? "Email Failed"
                         : "SMTP Setup Needed"}

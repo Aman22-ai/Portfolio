@@ -294,12 +294,12 @@ export default function Scene3D() {
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("resize", onResize);
 
-    const clock = new THREE.Clock();
+    const startTime = performance.now();
     let frameId;
 
     const animate = () => {
       frameId = requestAnimationFrame(animate);
-      const t = clock.getElapsedTime();
+      const t = (performance.now() - startTime) * 0.001;
 
       mouse.sx += (mouse.tx - mouse.sx) * 0.055;
       mouse.sy += (mouse.ty - mouse.sy) * 0.055;

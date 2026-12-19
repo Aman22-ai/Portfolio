@@ -66,14 +66,40 @@ main,
   padding-right: 1.5rem;
 }
 
-.top-progress {
+.scroll-tracker {
   position: fixed;
   top: 0;
   left: 0;
-  height: 2px;
+  right: 0;
+  height: 3px;
   z-index: 60;
+  background: rgba(255, 255, 255, 0.05);
+  pointer-events: none;
+}
+
+.top-progress {
+  height: 100%;
   background: linear-gradient(90deg, var(--cyan), var(--indigo));
-  box-shadow: 0 0 10px var(--cyan);
+  box-shadow: 0 0 12px var(--cyan);
+}
+
+.scroll-badge {
+  position: absolute;
+  top: 4px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+  background: rgba(8, 12, 22, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: var(--cyan);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.68rem;
+  font-weight: 600;
+  box-shadow: 0 4px 16px rgba(56, 189, 248, 0.28);
+  backdrop-filter: blur(10px);
 }
 
 /* Floating Pill Navbar */
