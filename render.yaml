@@ -8,6 +8,10 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: aman-portfolio-db
+          property: connectionString
       - key: ADMIN_EMAIL
         value: kumaraman13g@gmail.com
       - key: ADMIN_PASSWORD
@@ -22,3 +26,7 @@ services:
         sync: false
       - key: NOTIFY_TO
         value: kumaraman13g@gmail.com
+
+databases:
+  - name: aman-portfolio-db
+    plan: free

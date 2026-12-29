@@ -288,7 +288,9 @@ export default function AdminPage({ onBack }) {
               <h1>Admin Console</h1>
               <span className="admin-status-pill">
                 <i />
-                {storageMeta.storage === "mysql"
+                {storageMeta.storage === "postgres"
+                  ? "PostgreSQL Connected"
+                  : storageMeta.storage === "mysql"
                   ? `MySQL (${storageMeta.database})`
                   : "Backend Connected"}
               </span>

@@ -1,25 +1,29 @@
 const fs = require("fs");
 const path = require("path");
 const mysql = require("mysql2/promise");
+const { Pool: PgPool } = require("pg");
 const { buildNotificationEmail } = require("./emailTemplate");
 
 const DATA_DIR = path.join(__dirname, "data");
 const DATA_FILE = path.join(DATA_DIR, "submissions.json");
 
-const MYSQL_CONFIG = process.env.DATABASE_URL
-  ? process.env.DATABASE_URL
-  : {
-      host: process.env.MYSQL_HOST || "127.0.0.1",
-      port: Number(process.env.MYSQL_PORT || 3306),
-      user: process.env.MYSQL_USER || "root",
-      password: process.env.MYSQL_PASSWORD ?? "",
-      database: process.env.MYSQL_DATABASE || "aman_portfolio",
-      waitForConnections: true,
-      connectionLimit: 10,
-      connectTimeout: 4000,
-    };
+const MYSQL_CONFIG =
+  process.env.DATABASE_URL &&
+  process.env.DATABASE_URL.startsWith("mysql")
+    ? process.env.DATABASE_URL
+    : {
+        host: process.env.MYSQL_HOST || "127.0.0.1",
+        port: Number(process.env.MYSQL_PORT || 3306),
+        user: process.env.MYSQL_USER || "root",
+        password: process.env.MYSQL_PASSWORD ?? "",
+        database: process.env.MYSQL_DATABASE || "aman_portfolio",
+        waitForConnections: true,
+        connectionLimit: 10,
+        connectTimeout: 4000,
+      };
 
-let pool = null;
+let mysqlPool = null;
+let pgPool = null;
 let storageMode = "json";
 
 function ensureJsonFile() {
@@ -69,24 +73,88 @@ function mapRow(row) {
   return entry;
 }
 
+async function initPostgres(connectionString) {
+  const needsSsl =
+    connectionString.includes(".render.com") ||
+    connectionString.includes("sslmode=require");
+
+  const createPool = (useSsl) =>
+    new PgPool({
+      connectionString,
+      ssl: useSsl ? { rejectUnauthorized: false } : false,
+      connectionTimeoutMillis: 6000,
+    });
+
+  let candidate = createPool(needsSsl);
+  try {
+    await candidate.query("SELECT 1");
+  } catch (err) {
+    await candidate.end().catch(() => {});
+    if (needsSsl && String(err.message).includes("does not support SSL")) {
+      candidate = createPool(false);
+      await candidate.query("SELECT 1");
+    } else if (!needsSsl) {
+      candidate = createPool(true);
+      await candidate.query("SELECT 1");
+    } else {
+      throw err;
+    }
+  }
+
+  pgPool = candidate;
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS submissions (
+      id VARCHAR(64) PRIMARY KEY,
+      name VARCHAR(150) NOT NULL,
+      email VARCHAR(255) NOT NULL,
+      subject VARCHAR(255) NOT NULL,
+      message TEXT NOT NULL,
+      status VARCHAR(16) NOT NULL DEFAULT 'unread',
+      email_status VARCHAR(64) NOT NULL DEFAULT 'smtp_not_configured',
+      email_error TEXT,
+      notification_html TEXT,
+      created_at TIMESTAMPTZ NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_submissions_created_at ON submissions (created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_submissions_status ON submissions (status);
+  `);
+
+  storageMode = "postgres";
+  return { storageMode, database: "postgresql" };
+}
+
 async function initDatabase() {
-  // Skip localhost MySQL probe in cloud if no MYSQL_HOST/DATABASE_URL was supplied
-  const isRemoteWithoutDbConfig =
+  const dbUrl = process.env.DATABASE_URL || "";
+
+  // 1. PostgreSQL (Render Postgres or external Postgres)
+  if (dbUrl.startsWith("postgres://") || dbUrl.startsWith("postgresql://")) {
+    try {
+      return await initPostgres(dbUrl);
+    } catch (err) {
+      console.warn(
+        `PostgreSQL unavailable (${err.code || err.message}); falling back.`
+      );
+      pgPool = null;
+    }
+  }
+
+  // 2. Skip localhost MySQL probe on Render if no MySQL host was supplied
+  const isRemoteWithoutMysql =
     Boolean(process.env.RENDER) &&
     !process.env.MYSQL_HOST &&
-    !process.env.DATABASE_URL;
+    !dbUrl.startsWith("mysql");
 
-  if (isRemoteWithoutDbConfig) {
+  if (isRemoteWithoutMysql) {
     ensureJsonFile();
     storageMode = "json";
     return { storageMode, database: "submissions.json" };
   }
 
+  // 3. MySQL (XAMPP local or Cloud MySQL)
   try {
     if (typeof MYSQL_CONFIG === "string") {
-      pool = mysql.createPool(MYSQL_CONFIG);
+      mysqlPool = mysql.createPool(MYSQL_CONFIG);
     } else {
-      // Ensure database exists first on XAMPP/MySQL
       const bootstrapConn = await mysql.createConnection({
         host: MYSQL_CONFIG.host,
         port: MYSQL_CONFIG.port,
@@ -99,10 +167,10 @@ async function initDatabase() {
       );
       await bootstrapConn.end();
 
-      pool = mysql.createPool(MYSQL_CONFIG);
+      mysqlPool = mysql.createPool(MYSQL_CONFIG);
     }
 
-    await pool.query(`
+    await mysqlPool.query(`
       CREATE TABLE IF NOT EXISTS submissions (
         id VARCHAR(64) PRIMARY KEY,
         name VARCHAR(150) NOT NULL,
@@ -119,10 +187,9 @@ async function initDatabase() {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
-    // Migrate any existing local JSON entries into MySQL once
     const existingJson = readJsonSubmissions();
     for (const item of existingJson) {
-      await pool.query(
+      await mysqlPool.query(
         `INSERT IGNORE INTO submissions
           (id, name, email, subject, message, status, email_status, email_error, notification_html, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -153,7 +220,7 @@ async function initDatabase() {
     console.warn(
       `MySQL unavailable (${err.code || err.message}); falling back to JSON storage.`
     );
-    pool = null;
+    mysqlPool = null;
     ensureJsonFile();
     storageMode = "json";
     return { storageMode, database: "submissions.json" };
@@ -164,7 +231,9 @@ function getStorageInfo() {
   return {
     storage: storageMode,
     database:
-      storageMode === "mysql"
+      storageMode === "postgres"
+        ? "postgresql"
+        : storageMode === "mysql"
         ? typeof MYSQL_CONFIG === "string"
           ? "mysql"
           : MYSQL_CONFIG.database
@@ -173,8 +242,14 @@ function getStorageInfo() {
 }
 
 async function listSubmissions() {
-  if (storageMode === "mysql" && pool) {
-    const [rows] = await pool.query(
+  if (storageMode === "postgres" && pgPool) {
+    const { rows } = await pgPool.query(
+      "SELECT * FROM submissions ORDER BY created_at DESC"
+    );
+    return rows.map(mapRow);
+  }
+  if (storageMode === "mysql" && mysqlPool) {
+    const [rows] = await mysqlPool.query(
       "SELECT * FROM submissions ORDER BY created_at DESC"
     );
     return rows.map(mapRow);
@@ -186,8 +261,29 @@ async function listSubmissions() {
 }
 
 async function insertSubmission(entry) {
-  if (storageMode === "mysql" && pool) {
-    await pool.query(
+  if (storageMode === "postgres" && pgPool) {
+    await pgPool.query(
+      `INSERT INTO submissions
+        (id, name, email, subject, message, status, email_status, email_error, notification_html, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        entry.id,
+        entry.name,
+        entry.email,
+        entry.subject,
+        entry.message,
+        entry.status,
+        entry.emailStatus,
+        entry.emailError || "",
+        entry.notificationHtml || "",
+        new Date(entry.createdAt),
+      ]
+    );
+    return entry;
+  }
+
+  if (storageMode === "mysql" && mysqlPool) {
+    await mysqlPool.query(
       `INSERT INTO submissions
         (id, name, email, subject, message, status, email_status, email_error, notification_html, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -214,8 +310,16 @@ async function insertSubmission(entry) {
 }
 
 async function updateSubmissionEmailResult(id, emailStatus, emailError) {
-  if (storageMode === "mysql" && pool) {
-    await pool.query(
+  if (storageMode === "postgres" && pgPool) {
+    await pgPool.query(
+      "UPDATE submissions SET email_status = $1, email_error = $2 WHERE id = $3",
+      [emailStatus, emailError || "", id]
+    );
+    return;
+  }
+
+  if (storageMode === "mysql" && mysqlPool) {
+    await mysqlPool.query(
       "UPDATE submissions SET email_status = ?, email_error = ? WHERE id = ?",
       [emailStatus, emailError || "", id]
     );
@@ -233,15 +337,25 @@ async function updateSubmissionEmailResult(id, emailStatus, emailError) {
 
 async function updateSubmissionStatus(id, status) {
   const next = status === "read" ? "read" : "unread";
-  if (storageMode === "mysql" && pool) {
-    const [result] = await pool.query(
+
+  if (storageMode === "postgres" && pgPool) {
+    const { rows } = await pgPool.query(
+      "UPDATE submissions SET status = $1 WHERE id = $2 RETURNING *",
+      [next, id]
+    );
+    return rows[0] ? mapRow(rows[0]) : null;
+  }
+
+  if (storageMode === "mysql" && mysqlPool) {
+    const [result] = await mysqlPool.query(
       "UPDATE submissions SET status = ? WHERE id = ?",
       [next, id]
     );
     if (result.affectedRows === 0) return null;
-    const [rows] = await pool.query("SELECT * FROM submissions WHERE id = ?", [
-      id,
-    ]);
+    const [rows] = await mysqlPool.query(
+      "SELECT * FROM submissions WHERE id = ?",
+      [id]
+    );
     return rows[0] ? mapRow(rows[0]) : null;
   }
 
@@ -258,10 +372,18 @@ async function updateSubmissionStatus(id, status) {
 }
 
 async function deleteSubmissionById(id) {
-  if (storageMode === "mysql" && pool) {
-    const [result] = await pool.query("DELETE FROM submissions WHERE id = ?", [
+  if (storageMode === "postgres" && pgPool) {
+    const result = await pgPool.query("DELETE FROM submissions WHERE id = $1", [
       id,
     ]);
+    return result.rowCount > 0;
+  }
+
+  if (storageMode === "mysql" && mysqlPool) {
+    const [result] = await mysqlPool.query(
+      "DELETE FROM submissions WHERE id = ?",
+      [id]
+    );
     return result.affectedRows > 0;
   }
 
