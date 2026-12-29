@@ -24,6 +24,10 @@ export default function AdminPage({ onBack }) {
   const [authError, setAuthError] = useState("");
 
   const [submissions, setSubmissions] = useState([]);
+  const [storageMeta, setStorageMeta] = useState({
+    storage: "",
+    database: "",
+  });
   const [emailConfigured, setEmailConfigured] = useState(false);
   const [loadingData, setLoadingData] = useState(false);
   const [dataError, setDataError] = useState("");
@@ -54,6 +58,10 @@ export default function AdminPage({ onBack }) {
         });
         const list = Array.isArray(data.submissions) ? data.submissions : [];
         setSubmissions(list);
+        setStorageMeta({
+          storage: data.storage || "",
+          database: data.database || "",
+        });
         setEmailConfigured(Boolean(data.emailConfigured));
         setSelectedId((prev) =>
           prev && list.some((i) => i.id === prev) ? prev : list[0]?.id || null
@@ -279,7 +287,10 @@ export default function AdminPage({ onBack }) {
             <div className="admin-title-row">
               <h1>Admin Console</h1>
               <span className="admin-status-pill">
-                <i /> Backend Connected
+                <i />
+                {storageMeta.storage === "mysql"
+                  ? `MySQL (${storageMeta.database})`
+                  : "Backend Connected"}
               </span>
               <span
                 className={`admin-status-pill ${

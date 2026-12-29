@@ -4,6 +4,15 @@ const path = require("path");
 const crypto = require("crypto");
 const nodemailer = require("nodemailer");
 const { buildNotificationEmail } = require("./emailTemplate");
+const {
+  initDatabase,
+  getStorageInfo,
+  listSubmissions,
+  insertSubmission,
+  updateSubmissionEmailResult,
+  updateSubmissionStatus,
+  deleteSubmissionById,
+} = require("./db");
 
 function loadEnv() {
   const envPath = path.resolve(__dirname, "..", ".env");
@@ -31,8 +40,6 @@ const NOTIFY_TO = process.env.NOTIFY_TO || ADMIN_EMAIL;
 const TOKEN_SECRET =
   process.env.TOKEN_SECRET || "aman-portfolio-secret-key-2026";
 
-const DATA_DIR = path.join(__dirname, "data");
-const DATA_FILE = path.join(DATA_DIR, "submissions.json");
 const BUILD_DIR = path.resolve(__dirname, "..", "build");
 
 const MIME_TYPES = {
@@ -57,7 +64,11 @@ function serveStaticFrontend(req, res, pathname) {
     .replace(/^(\.\.[/\\])+/, "");
   let filePath = path.join(BUILD_DIR, safePath);
 
-  if (!filePath.startsWith(BUILD_DIR) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+  if (
+    !filePath.startsWith(BUILD_DIR) ||
+    !fs.existsSync(filePath) ||
+    fs.statSync(filePath).isDirectory()
+  ) {
     filePath = path.join(BUILD_DIR, "index.html");
   }
 
@@ -71,31 +82,6 @@ function serveStaticFrontend(req, res, pathname) {
   return true;
 }
 
-function ensureStorage() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-  if (!fs.existsSync(DATA_FILE)) {
-    fs.writeFileSync(DATA_FILE, "[]", "utf8");
-  }
-}
-
-function readSubmissions() {
-  ensureStorage();
-  try {
-    const raw = fs.readFileSync(DATA_FILE, "utf8");
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeSubmissions(items) {
-  ensureStorage();
-  fs.writeFileSync(DATA_FILE, JSON.stringify(items, null, 2), "utf8");
-}
-
 async function sendAdminNotification(entry) {
   const resendKey = process.env.RESEND_API_KEY;
   const smtpUser = process.env.SMTP_USER;
@@ -105,7 +91,6 @@ async function sendAdminNotification(entry) {
 
   const template = buildNotificationEmail(entry);
 
-  // Optional HTTPS delivery via Resend (never blocked by PaaS SMTP firewalls)
   if (resendKey) {
     try {
       const controller = new AbortController();
@@ -282,7 +267,11 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         service: "portfolio-backend",
-        emailConfigured: Boolean(process.env.SMTP_USER && process.env.SMTP_PASS),
+        ...getStorageInfo(),
+        emailConfigured: Boolean(
+          process.env.RESEND_API_KEY ||
+            (process.env.SMTP_USER && process.env.SMTP_PASS)
+        ),
       });
     }
 
@@ -321,20 +310,15 @@ const server = http.createServer(async (req, res) => {
         : "Add SMTP_USER and SMTP_PASS in .env to enable email delivery.";
       entry.notificationHtml = template.html;
 
-      const submissions = readSubmissions();
-      submissions.unshift(entry);
-      writeSubmissions(submissions);
+      await insertSubmission(entry);
 
       if (emailConfigured) {
-        // Wait up to 2.5s for fast confirmation, otherwise finish in background so UI never hangs
-        const emailJob = sendAdminNotification(entry).then((emailResult) => {
-          const current = readSubmissions();
-          const idx = current.findIndex((item) => item.id === entry.id);
-          if (idx !== -1) {
-            current[idx].emailStatus = emailResult.emailStatus;
-            current[idx].emailError = emailResult.emailError;
-            writeSubmissions(current);
-          }
+        const emailJob = sendAdminNotification(entry).then(async (emailResult) => {
+          await updateSubmissionEmailResult(
+            entry.id,
+            emailResult.emailStatus,
+            emailResult.emailError
+          );
           return emailResult;
         });
 
@@ -349,7 +333,7 @@ const server = http.createServer(async (req, res) => {
 
       return sendJson(res, 201, {
         success: true,
-        message: "Submission saved successfully.",
+        message: "Submission saved to database successfully.",
         emailStatus: entry.emailStatus,
         entry,
       });
@@ -379,15 +363,13 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (req.method === "GET" && pathname === "/api/submissions") {
-        const submissions = readSubmissions().map((item) => ({
-          ...item,
-          notificationHtml:
-            item.notificationHtml || buildNotificationEmail(item).html,
-        }));
+        const submissions = await listSubmissions();
         return sendJson(res, 200, {
           submissions,
+          ...getStorageInfo(),
           emailConfigured: Boolean(
-            process.env.SMTP_USER && process.env.SMTP_PASS
+            process.env.RESEND_API_KEY ||
+              (process.env.SMTP_USER && process.env.SMTP_PASS)
           ),
         });
       }
@@ -398,21 +380,11 @@ const server = http.createServer(async (req, res) => {
       ) {
         const id = pathname.replace("/api/submissions/", "");
         const { status } = await parseBody(req);
-        const submissions = readSubmissions();
-        const index = submissions.findIndex((item) => item.id === id);
-        if (index === -1) {
+        const updated = await updateSubmissionStatus(id, status);
+        if (!updated) {
           return sendJson(res, 404, { error: "Submission not found." });
         }
-        submissions[index].status = status === "read" ? "read" : "unread";
-        writeSubmissions(submissions);
-        return sendJson(res, 200, {
-          submission: {
-            ...submissions[index],
-            notificationHtml:
-              submissions[index].notificationHtml ||
-              buildNotificationEmail(submissions[index]).html,
-          },
-        });
+        return sendJson(res, 200, { submission: updated });
       }
 
       if (
@@ -420,12 +392,10 @@ const server = http.createServer(async (req, res) => {
         pathname.startsWith("/api/submissions/")
       ) {
         const id = pathname.replace("/api/submissions/", "");
-        const submissions = readSubmissions();
-        const filtered = submissions.filter((item) => item.id !== id);
-        if (filtered.length === submissions.length) {
+        const removed = await deleteSubmissionById(id);
+        if (!removed) {
           return sendJson(res, 404, { error: "Submission not found." });
         }
-        writeSubmissions(filtered);
         return sendJson(res, 200, { success: true });
       }
     }
@@ -442,15 +412,19 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-ensureStorage();
-server.on("error", (err) => {
-  if (err.code === "EADDRINUSE") {
-    console.log(`Portfolio backend already running on port ${PORT}`);
-    process.exit(0);
-  }
-  console.error(err);
-  process.exit(1);
-});
-server.listen(PORT, () => {
-  console.log(`Portfolio backend running at http://localhost:${PORT}`);
+initDatabase().then((info) => {
+  server.on("error", (err) => {
+    if (err.code === "EADDRINUSE") {
+      console.log(`Portfolio backend already running on port ${PORT}`);
+      process.exit(0);
+    }
+    console.error(err);
+    process.exit(1);
+  });
+
+  server.listen(PORT, () => {
+    console.log(
+      `Portfolio backend running at http://localhost:${PORT} [${info.storageMode}: ${info.database}]`
+    );
+  });
 });
